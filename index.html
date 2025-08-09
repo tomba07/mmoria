@@ -1,0 +1,717 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Realtime Roguelike Multiplayer</title>
+    <script src="https://cdn.jsdelivr.net/npm/phaser@3.55.2/dist/phaser.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/rot-js@2.2.0/dist/rot.min.js"></script>
+    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+    <style>
+      body {
+        margin: 0;
+        background: #000;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        height: 100vh;
+      }
+      canvas {
+        border: 1px solid #fff;
+      }
+      #controls {
+        position: absolute;
+        top: 10px;
+        left: 10px;
+        color: white;
+        font-family: monospace;
+      }
+      #action-log {
+        position: absolute;
+        bottom: 10px;
+        left: 10px;
+        width: 300px;
+        height: 150px;
+        background: rgba(0, 0, 0, 0.7);
+        color: white;
+        font-family: monospace;
+        font-size: 12px;
+        padding: 10px;
+        overflow-y: auto;
+        border: 1px solid #fff;
+      }
+      #game-over,
+      #win,
+      #waiting,
+      #restart-countdown {
+        display: none;
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        background: rgba(0, 0, 0, 0.9);
+        color: white;
+        font-family: monospace;
+        font-size: 16px;
+        padding: 20px;
+        border: 2px solid #ff0000;
+        text-align: center;
+      }
+      #win {
+        border-color: #00ff00;
+      }
+      #waiting,
+      #restart-countdown {
+        border-color: #ffff00;
+      }
+      #game-over button,
+      #win button {
+        margin-top: 10px;
+        padding: 5px 10px;
+        font-family: monospace;
+        font-size: 14px;
+        background: #333;
+        color: white;
+        border: 1px solid #fff;
+        cursor: pointer;
+      }
+      #game-over button:hover,
+      #win button:hover {
+        background: #555;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="controls">
+      <p>Move: Arrow Keys (Hold for repeated actions, turn-based); Confirm dialogs: Space/Enter</p>
+    </div>
+    <div id="action-log"></div>
+    <div id="waiting"><p>Waiting for another player...</p></div>
+    <div id="game-over">
+      <h2>Game Over!</h2>
+      <p id="game-over-stats"></p>
+      <button onclick="backToLobby()">Back to Lobby</button>
+    </div>
+    <div id="win">
+      <h2>You Win!</h2>
+      <p id="win-stats"></p>
+      <button onclick="backToLobby()">Back to Lobby</button>
+    </div>
+    <div id="restart-countdown"><p id="countdown-text"></p></div>
+    <script>
+      const tileSize = 12,
+        moveCooldown = 200,
+        actionCooldown = 150,
+        turnDuration = 10000;
+      let mapWidth,
+        mapHeight,
+        map,
+        players,
+        player,
+        enemies,
+        potions,
+        cursors,
+        textGroup,
+        fov,
+        explored,
+        visible,
+        turnTimerText,
+        hpText;
+      let isGameOver = false,
+        gameStarted = false,
+        mode = "lobby";
+      let actionLog = [],
+        lastLogMessage = null,
+        lastLogCount = 0,
+        lastMoveTime = 0;
+      let pendingAction = null,
+        turnActive = false,
+        turnTimeLeft = 0;
+
+      const socket = io("http://localhost:3000", { autoConnect: false });
+
+      const config = {
+        type: Phaser.AUTO,
+        width: 800,
+        height: 600,
+        parent: "game",
+        scene: { preload, create, update },
+        pixelArt: true,
+        scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH }
+      };
+      const game = new Phaser.Game(config);
+
+      function preload() {}
+
+      function create() {
+        cursors = this.input.keyboard.createCursorKeys();
+        textGroup = this.add.group();
+        hpText = this.add.text(510, 430, "HP: 10", { fontFamily: "monospace", fontSize: "16px", color: "#ffffff" });
+        turnTimerText = this.add.text(510, 450, "", { fontFamily: "monospace", fontSize: "16px", color: "#ffffff" });
+        this.input.keyboard.on("keydown-SPACE", handleDialogConfirm);
+        this.input.keyboard.on("keydown-ENTER", handleDialogConfirm);
+        startLobby();
+      }
+
+      function handleDialogConfirm() {
+        const gameOverDialog = document.getElementById("game-over");
+        const winDialog = document.getElementById("win");
+        const waitingDialog = document.getElementById("waiting");
+        if (
+          gameOverDialog.style.display === "block" ||
+          winDialog.style.display === "block" ||
+          waitingDialog.style.display === "block"
+        ) {
+          backToLobby();
+        }
+      }
+
+      function update(time, delta) {
+        if (isGameOver || !gameStarted || !player?.alive) return;
+
+        if (!turnActive) {
+          turnTimerText.setText("");
+          return;
+        }
+
+        if (mode !== "lobby" && turnActive) {
+          turnTimeLeft -= delta;
+          const secondsLeft = Math.ceil(turnTimeLeft / 1000);
+          const barLength = 10;
+          const filled = Math.max(0, Math.min(barLength, secondsLeft));
+          const empty = barLength - filled;
+          turnTimerText.setText(`[${"=".repeat(filled)}${" ".repeat(empty)}]`);
+          if (turnTimeLeft <= 0 && mode === "single") {
+            if (pendingAction) resolvePlayerAction(player, pendingAction);
+            resolveEnemyTurn();
+            pendingAction = null;
+            if (!isGameOver) startTurn();
+          }
+        } else {
+          turnTimerText.setText("");
+        }
+
+        if (time - lastMoveTime < moveCooldown) return;
+
+        let dx = 0,
+          dy = 0,
+          direction = "";
+        if (cursors.left.isDown) {
+          dx = -1;
+          direction = "west";
+        } else if (cursors.right.isDown) {
+          dx = 1;
+          direction = "east";
+        } else if (cursors.up.isDown) {
+          dy = -1;
+          direction = "north";
+        } else if (cursors.down.isDown) {
+          dy = 1;
+          direction = "south";
+        }
+
+        if (dx || dy) {
+          pendingAction = { action: "move", dx, dy, direction };
+          if (mode === "single" || mode === "lobby") {
+            if (pendingAction) resolvePlayerAction(player, pendingAction);
+            if (mode === "single") resolveEnemyTurn();
+            pendingAction = null;
+            if (!isGameOver) startTurn();
+          } else if (mode === "multi") {
+            socket.emit("action", pendingAction);
+            pendingAction = null;
+          }
+          lastMoveTime = time;
+          localUpdate();
+        }
+      }
+
+      function startTurn() {
+        pendingAction = null;
+        turnActive = true;
+        turnTimeLeft = turnDuration;
+      }
+
+      function initDisplay(width, height) {
+        if (textGroup) {
+          textGroup.clear(true, true);
+        }
+        mapWidth = width;
+        mapHeight = height;
+        for (let y = 0; y < height; y++)
+          for (let x = 0; x < width; x++)
+            textGroup.add(
+              game.scene.scenes[0].add
+                .text(x * tileSize, y * tileSize, "", { fontFamily: "monospace", fontSize: "12px", color: "#ffffff" })
+                .setOrigin(0)
+            );
+        game.scene.scenes[0].cameras.main.setBounds(0, 0, width * tileSize, height * tileSize);
+      }
+
+      function generateMap() {
+        map = Array(mapHeight)
+          .fill()
+          .map(() => Array(mapWidth).fill("#"));
+        const dungeon = new ROT.Map.Digger(mapWidth, mapHeight);
+        dungeon.create((x, y, value) => {
+          map[y][x] = value ? "#" : ".";
+        });
+
+        const freeCells = [];
+        for (let y = 0; y < mapHeight; y++)
+          for (let x = 0; x < mapWidth; x++) if (map[y][x] === ".") freeCells.push({ x, y });
+
+        enemies = Array(5)
+          .fill()
+          .map(() => {
+            const pos = freeCells.splice(Math.floor(Math.random() * freeCells.length), 1)[0];
+            return pos
+              ? {
+                  x: pos.x,
+                  y: pos.y,
+                  char: "g",
+                  hp: 5,
+                  stepsTaken: 0,
+                  fleeSteps: Math.floor(Math.random() * 3) + 3, // Random 3-5 steps
+                  isResting: false
+                }
+              : null;
+          })
+          .filter(Boolean);
+        return freeCells;
+      }
+
+      function resolvePlayerAction(player, action) {
+        const now = Date.now();
+        if (now - player.lastActionTime < actionCooldown) return;
+        player.lastActionTime = now;
+        const newX = player.x + action.dx,
+          newY = player.y + action.dy;
+        if (newX < 0 || newX >= mapWidth || newY < 0 || newY >= mapHeight) return;
+        const tile = map[newY][newX];
+        if (mode === "lobby") {
+          if (tile === ".") {
+            player.x = newX;
+            player.y = newY;
+            addToActionLog(`${player.name} moves ${action.direction}.`, "white");
+          } else if (tile === "M") {
+            startMulti();
+          } else if (tile === "S") {
+            startSingle();
+          }
+        } else if (mode === "single") {
+          if (tile === ".") {
+            let blocked = false;
+            for (let i = 0; i < enemies.length; i++) {
+              const enemy = enemies[i];
+              if (enemy.x === newX && enemy.y === newY) {
+                enemy.hp -= 2;
+                addToActionLog(`${player.name} attacks goblin for 2 damage.`, "red");
+                if (enemy.hp <= 0) {
+                  enemies.splice(i, 1);
+                  addToActionLog("Goblin defeated.", "green");
+                }
+                blocked = true;
+                break;
+              }
+            }
+            if (!blocked) {
+              for (let i = 0; i < potions.length; i++) {
+                if (potions[i].x === newX && potions[i].y === newY) {
+                  player.hp += potions[i].heal;
+                  addToActionLog(`Picked up potion, healed ${potions[i].heal} HP.`, "green");
+                  potions.splice(i, 1);
+                  break;
+                }
+              }
+              player.x = newX;
+              player.y = newY;
+              addToActionLog(`${player.name} moves ${action.direction}.`, "white");
+            }
+          }
+        }
+        if (mode !== "lobby") {
+          hpText.setText(`HP: ${player.hp}`);
+        }
+        localUpdate();
+      }
+
+      function resolveEnemyTurn() {
+        if (!player.alive) return;
+        enemies.forEach((enemy, index) => {
+          let playerVisible = false;
+          const enemyFOV = new ROT.FOV.PreciseShadowcasting((x, y) => {
+            if (x < 0 || x >= mapWidth || y < 0 || y >= mapHeight) return false;
+            return map[y][x] !== "#";
+          });
+          enemyFOV.compute(enemy.x, enemy.y, 10, (x, y) => {
+            if (x === player.x && y === player.y) playerVisible = true;
+          });
+
+          if (!playerVisible) {
+            enemy.stepsTaken = 0;
+            enemy.isResting = false;
+            return; // Stay put
+          }
+
+          if (enemy.isResting) {
+            enemy.isResting = false;
+            enemy.stepsTaken = 0;
+            enemy.fleeSteps = Math.floor(Math.random() * 3) + 3; // New random flee duration
+            addToActionLog(`Goblin ${index + 1} rests.`, "yellow");
+            return;
+          }
+
+          if (enemy.hp <= 2) {
+            // Flee
+            const possibleMoves = [];
+            const dirs = [
+              [0, 1],
+              [0, -1],
+              [1, 0],
+              [-1, 0]
+            ];
+            dirs.forEach((d) => {
+              const nx = enemy.x + d[0];
+              const ny = enemy.y + d[1];
+              if (
+                nx >= 0 &&
+                nx < mapWidth &&
+                ny >= 0 &&
+                ny < mapHeight &&
+                map[ny][nx] === "." &&
+                !enemies.some((e, i) => i !== index && e.x === nx && e.y === ny) &&
+                nx !== player.x &&
+                ny !== player.y
+              ) {
+                possibleMoves.push({ x: nx, y: ny });
+              }
+            });
+            if (possibleMoves.length > 0) {
+              possibleMoves.sort((a, b) => {
+                const distA = Math.abs(a.x - player.x) + Math.abs(a.y - player.y);
+                const distB = Math.abs(b.x - player.x) + Math.abs(b.y - player.y);
+                return distB - distA; // Maximize distance
+              });
+              const next = possibleMoves[0];
+              enemy.x = next.x;
+              enemy.y = next.y;
+              enemy.stepsTaken++;
+              addToActionLog(`Goblin ${index + 1} flees.`, "yellow");
+              if (enemy.stepsTaken >= enemy.fleeSteps) {
+                enemy.isResting = true;
+              }
+            }
+            return;
+          }
+
+          // Reset steps when switching to chase
+          enemy.stepsTaken = 0;
+          enemy.isResting = false;
+
+          // Chase
+          const path = [];
+          new ROT.Path.AStar(
+            player.x,
+            player.y,
+            (x, y) => {
+              if (x < 0 || x >= mapWidth || y < 0 || y >= mapHeight || map[y][x] === "#") return false;
+              return (
+                !enemies.some((e, i) => i !== index && e.x === x && e.y === y) || (x === player.x && y === player.y)
+              );
+            },
+            { topology: 4 }
+          ).compute(enemy.x, enemy.y, (x, y) => path.push({ x, y }));
+
+          if (path.length > 1) {
+            const next = path[1];
+            if (next.x === player.x && next.y === player.y) {
+              player.hp -= 1;
+              addToActionLog(`Goblin ${index + 1} attacks ${player.name} for 1 damage. HP: ${player.hp}`, "red");
+              if (player.hp <= 0) {
+                player.alive = false;
+                addToActionLog(`${player.name} defeated.`, "red");
+              }
+            } else {
+              enemy.x = next.x;
+              enemy.y = next.y;
+              addToActionLog(`Goblin ${index + 1} moves.`, "yellow");
+            }
+          }
+        });
+        if (mode !== "lobby") {
+          hpText.setText(`HP: ${player.hp}`);
+        }
+        localUpdate();
+      }
+
+      function checkGameEnd() {
+        if (mode !== "single") return;
+        if (!player.alive) {
+          isGameOver = true;
+          showGameOver("You were defeated.");
+        } else if (enemies.length === 0) {
+          isGameOver = true;
+          showWin(player.name);
+        }
+      }
+
+      function localUpdate() {
+        updateFOV();
+        if (mode === "single") checkGameEnd();
+      }
+
+      function clearDialogs() {
+        ["game-over", "win", "waiting", "restart-countdown"].forEach(
+          (id) => (document.getElementById(id).style.display = "none")
+        );
+      }
+
+      function startLobby() {
+        clearDialogs();
+        mode = "lobby";
+        mapWidth = 10;
+        mapHeight = 5;
+        map = [
+          ["#", "#", "#", "#", "#", "#", "#", "#", "#", "#"],
+          ["#", ".", ".", ".", ".", ".", ".", ".", ".", "#"],
+          ["#", ".", "M", ".", ".", ".", ".", ".", "S", "#"],
+          ["#", ".", ".", ".", ".", ".", ".", ".", ".", "#"],
+          ["#", "#", "#", "#", "#", "#", "#", "#", "#", "#"]
+        ];
+        initDisplay(mapWidth, mapHeight);
+        player = {
+          id: "local",
+          name: "Player",
+          x: 4,
+          y: 2,
+          char: "@",
+          hp: 10,
+          alive: true,
+          lastActionTime: 0
+        };
+        players = { local: player };
+        enemies = [];
+        potions = [];
+        explored = Array(mapHeight)
+          .fill()
+          .map(() => Array(mapWidth).fill(false));
+        visible = Array(mapHeight)
+          .fill()
+          .map(() => Array(mapWidth).fill(false));
+        gameStarted = true;
+        isGameOver = false;
+        fov = new ROT.FOV.PreciseShadowcasting(
+          (x, y) => x >= 0 && x < mapWidth && y >= 0 && y < mapHeight && map[y][x] !== "#"
+        );
+        updateFOV();
+        hpText.setVisible(false);
+        turnTimerText.setText("");
+        addToActionLog("Welcome to the lobby. Choose a door: M for Multiplayer, S for Singleplayer.", "white");
+        startTurn();
+      }
+
+      function startMulti() {
+        mode = "multi";
+        potions = [];
+        socket.connect();
+      }
+
+      function startSingle() {
+        clearDialogs();
+        mode = "single";
+        mapWidth = 50;
+        mapHeight = 30;
+        let freeCells = generateMap();
+        const pos = freeCells.splice(Math.floor(Math.random() * freeCells.length), 1)[0];
+        player.x = pos.x;
+        player.y = pos.y;
+        player.hp = 10;
+        player.alive = true;
+        player.lastActionTime = 0;
+        players = { local: player };
+        potions = [];
+        for (let i = 0; i < 3; i++) {
+          if (freeCells.length > 0) {
+            const potPos = freeCells.splice(Math.floor(Math.random() * freeCells.length), 1)[0];
+            potions.push({ x: potPos.x, y: potPos.y, char: "!", heal: 5 });
+          }
+        }
+        initDisplay(mapWidth, mapHeight);
+        explored = Array(mapHeight)
+          .fill()
+          .map(() => Array(mapWidth).fill(false));
+        visible = Array(mapHeight)
+          .fill()
+          .map(() => Array(mapWidth).fill(false));
+        fov = new ROT.FOV.PreciseShadowcasting(
+          (x, y) => x >= 0 && x < mapWidth && y >= 0 && y < mapHeight && map[y][x] !== "#"
+        );
+        gameStarted = true;
+        isGameOver = false;
+        updateFOV();
+        hpText.setVisible(true);
+        hpText.setText(`HP: ${player.hp}`);
+        addToActionLog("You enter the dungeon alone.", "white");
+        startTurn();
+      }
+
+      socket.on("connect_error", () => alert("Failed to connect to server."));
+      socket.on("error", alert);
+
+      socket.on("init", (data) => {
+        clearDialogs();
+        ({ map, players, enemies, gameOver: isGameOver } = data);
+        mapWidth = 50;
+        mapHeight = 30;
+        potions = [];
+        initDisplay(mapWidth, mapHeight);
+        player = players[data.playerId];
+        explored = Array(mapHeight)
+          .fill()
+          .map(() => Array(mapWidth).fill(false));
+        visible = Array(mapHeight)
+          .fill()
+          .map(() => Array(mapWidth).fill(false));
+        fov = new ROT.FOV.PreciseShadowcasting(
+          (x, y) => x >= 0 && x < mapWidth && y >= 0 && y < mapHeight && map[y][x] !== "#"
+        );
+        gameStarted = Object.keys(players).length >= 2;
+        updateFOV();
+        hpText.setVisible(true);
+        hpText.setText(`HP: ${player.hp}`);
+        addToActionLog(`You (${player.name}) awaken in a dark dungeon.`, "white");
+        if (!gameStarted) document.getElementById("waiting").style.display = "block";
+      });
+
+      socket.on("start", ({ message }) => {
+        clearDialogs();
+        addToActionLog(message, "white");
+      });
+
+      socket.on("waiting", (message) => {
+        clearDialogs();
+        document.getElementById("waiting").style.display = "block";
+        document.getElementById("waiting").querySelector("p").textContent = message;
+      });
+
+      socket.on("startTurn", () => {
+        startTurn();
+      });
+
+      socket.on("update", (data) => {
+        ({ players, enemies, gameOver: isGameOver } = data);
+        player = players[socket.id];
+        hpText.setText(`HP: ${player.hp}`);
+        updateFOV();
+      });
+
+      socket.on("restartCountdown", ({ seconds }) => {
+        clearDialogs();
+        const countdownDiv = document.getElementById("restart-countdown");
+        const countdownText = document.getElementById("countdown-text");
+        countdownText.textContent = `Restarting in ${seconds}...`;
+        countdownDiv.style.display = "block";
+      });
+
+      socket.on("log", ({ message, color }) => addToActionLog(message, color));
+
+      socket.on("gameOver", ({ playerId }) => {
+        clearDialogs();
+        if (playerId === socket.id) showGameOver("You were defeated.");
+      });
+
+      socket.on("gameEnd", ({ winnerId, winner }) => {
+        clearDialogs();
+        isGameOver = true;
+        if (player.id === winnerId && player.alive) showWin(winner);
+        else showGameOver("You were defeated.");
+      });
+
+      socket.on("disconnect", () => {
+        if (mode === "multi") {
+          addToActionLog("Disconnected from server.", "red");
+          startLobby();
+        }
+      });
+
+      function backToLobby() {
+        clearDialogs();
+        if (mode === "multi") {
+          socket.disconnect();
+        }
+        startLobby();
+      }
+
+      function updateFOV() {
+        visible = Array(mapHeight)
+          .fill()
+          .map(() => Array(mapWidth).fill(false));
+        fov.compute(player.x, player.y, 10, (x, y) => {
+          if (x >= 0 && x < mapWidth && y >= 0 && y < mapHeight) {
+            visible[y][x] = true;
+            explored[y][x] = true;
+          }
+        });
+        updateDisplay();
+      }
+
+      function addToActionLog(message, color = "white") {
+        if (lastLogMessage === message && actionLog.length) {
+          lastLogCount++;
+          actionLog[actionLog.length - 1] = { text: `${message} (x${lastLogCount})`, color };
+        } else {
+          lastLogMessage = message;
+          lastLogCount = 1;
+          actionLog.push({ text: message, color });
+        }
+        if (actionLog.length > 10) actionLog.shift();
+        document.getElementById("action-log").innerHTML = actionLog
+          .map((log) => `<span style="color: ${log.color}">${log.text}</span>`)
+          .join("<br>");
+        document.getElementById("action-log").scrollTop = document.getElementById("action-log").scrollHeight;
+      }
+
+      function showGameOver(stats = "") {
+        isGameOver = true;
+        document.getElementById("game-over-stats").innerHTML = stats;
+        document.getElementById("game-over").style.display = "block";
+      }
+
+      function showWin(winner) {
+        isGameOver = true;
+        document.getElementById("win-stats").innerHTML = `${winner} defeated all enemies!`;
+        document.getElementById("win").style.display = "block";
+      }
+
+      function updateDisplay() {
+        let targetX = -1,
+          targetY = -1;
+        if (pendingAction) {
+          targetX = player.x + pendingAction.dx;
+          targetY = player.y + pendingAction.dy;
+        }
+        textGroup.getChildren().forEach((text, index) => {
+          const x = index % mapWidth,
+            y = Math.floor(index / mapWidth);
+          let char = map[y][x];
+          Object.values(players).forEach((p) => {
+            if (p.alive && x === p.x && y === p.y) char = p.id === player.id ? "@" : "P";
+          });
+          enemies.forEach((enemy) => {
+            if (x === enemy.x && y === enemy.y) char = enemy.char;
+          });
+          if (potions)
+            potions.forEach((potion) => {
+              if (x === potion.x && y === potion.y) char = potion.char;
+            });
+          text.setText(visible[y][x] ? char : explored[y][x] ? char : " ");
+          let tint = visible[y][x] ? 0xffffff : explored[y][x] ? 0x808080 : 0x000000;
+          if (x === targetX && y === targetY && visible[y][x]) tint = 0xff0000;
+          text.setTint(tint);
+        });
+        game.scene.scenes[0].cameras.main.centerOn(player.x * tileSize, player.y * tileSize);
+      }
+    </script>
+  </body>
+</html>
